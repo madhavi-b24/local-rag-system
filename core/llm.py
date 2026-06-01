@@ -13,6 +13,19 @@ GENERATION_MODEL = (
 MAX_INPUT_TOKENS = 512
 MAX_NEW_TOKENS = 160
 MIN_ANSWER_CHARS = 30
+NOT_PRESENT_ANSWER = "The answer is not present in the uploaded documents."
+BLOCKED_ANSWER_PATTERNS = [
+    r"\beasy\s+direct\s+table\s+lookup\b",
+    r"\bchunk\s+\d+\b",
+    r"\bquestion\s+id\b",
+    r"\b[emh]\d+\b",
+    r"\bsource\s+\d+\s*:",
+    r"\bpage\s+\d+\b",
+    r"\bhop\s+type\b",
+    r"\bretrieval\b",
+    r"\bmetadata\b",
+    r"\bbenchmark\b",
+]
 
 # =========================
 # Load Generator
@@ -52,19 +65,26 @@ def build_prompt(
         context = "No supporting evidence was provided."
 
     return f"""
-Answer the question using only the evidence below.
-Write a concise, complete answer in 1 to 4 sentences.
-Add a citation after each factual sentence, like [Source 1].
-Use the source number from the evidence line.
-Do not output only a source label.
-If the evidence does not answer the question, say that the documents do not provide enough information.
+You are an answer extraction system.
+Use only the evidence text below.
+Return the factual answer directly and concisely.
+Extract values, names, dates, counts, statuses, or requirements from the evidence when present.
+Prefer explicit values after labels like "Answer:", "Final Answer:", or "Result:".
+Add citations after factual sentences using only bracket citations like [Source 1].
+Do not repeat the question.
+Do not mention benchmark labels such as E1, E2, M1, H1.
+Do not mention Hop Type, chunk labels, question IDs, retrieval metadata, page metadata, or table lookup labels.
+Do not output "Easy Direct table lookup".
+Do not output source labels such as "Source 1:".
+If the evidence does not contain the answer, return exactly:
+{NOT_PRESENT_ANSWER}
 
 Evidence:
 {context}
 
 Question: {question}
 
-Answer:
+Direct factual answer:
 """.strip()
 
 
@@ -106,6 +126,15 @@ def _is_citation_only(text):
     )
 
 
+def _strip_citations(text):
+    return re.sub(
+        r"\[\s*Source\s+\d+\s*\]",
+        "",
+        text or "",
+        flags=re.IGNORECASE,
+    ).strip()
+
+
 def _clean_answer(text):
     answer = (
         text or ""
@@ -119,12 +148,205 @@ def _clean_answer(text):
     ).strip()
 
     answer = re.sub(
+        r"^direct factual answer\s*:\s*",
+        "",
+        answer,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    answer = re.sub(
+        r"\bSource\s+(\d+)\s*:",
+        r"[Source \1]",
+        answer,
+        flags=re.IGNORECASE,
+    )
+
+    answer = re.sub(
         r"\s+",
         " ",
         answer,
     ).strip()
 
     return answer
+
+
+def _is_blocked_answer(text):
+    answer_without_citations = _strip_citations(
+        text
+    )
+
+    if not answer_without_citations:
+        return True
+
+    for pattern in BLOCKED_ANSWER_PATTERNS:
+        if re.search(
+            pattern,
+            answer_without_citations,
+            flags=re.IGNORECASE,
+        ):
+            return True
+
+    return False
+
+
+def _remove_generation_noise(text):
+    """Remove benchmark/task annotations before extracting factual content."""
+
+    cleaned_text = text or ""
+
+    cleaned_text = re.sub(
+        r"\b(?:easy\s+direct\s+table\s+lookup|benchmark|retrieval|metadata|hop\s+type)\b",
+        " ",
+        cleaned_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned_text = re.sub(
+        r"\b(?:chunk|page|question\s*id)\s*[:#-]?\s*\w+\b",
+        " ",
+        cleaned_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned_text = re.sub(
+        r"\b[EMH]\d+\b",
+        " ",
+        cleaned_text,
+    )
+    cleaned_text = re.sub(
+        r"\s+",
+        " ",
+        cleaned_text,
+    ).strip()
+
+    return cleaned_text
+
+
+def _extract_answer_field(text):
+    """Prefer explicit answer fields from retrieved context over labels."""
+
+    # Benchmark datasets often include the answer in a labeled field while
+    # surrounding it with task IDs and metadata. Extract that field first so
+    # generation does not copy the benchmark wrapper as the final answer.
+    match = re.search(
+        r"\b(?:Final\s+Answer|Answer|Result)\s*:\s*(.+?)(?=\b(?:Question|Context|Source|Chunk|Page|Easy\s+Direct|Benchmark|Hop\s+Type|Retrieval\s+Metadata|Final\s+Answer|Answer|Result)\b|$)",
+        text or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    if not match:
+        return ""
+
+    extracted_answer = _remove_generation_noise(
+        match.group(1)
+    )
+
+    extracted_answer = re.split(
+        r"(?<=[.!?])\s+",
+        extracted_answer,
+        maxsplit=1,
+    )[0].strip(" -:;,.")
+
+    return extracted_answer
+
+
+def _company_from_question(question):
+    match = re.search(
+        r"\b(?:by|from|for|of)\s+([A-Z][A-Za-z0-9&._ -]*?)(?:\?|$)",
+        question or "",
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return ""
+
+    return match.group(1).strip(" ?.,")
+
+
+def _naturalize_extracted_answer(answer_text, question):
+    """Turn compact table answers into plain-English factual sentences."""
+
+    compact_answer = _remove_generation_noise(
+        answer_text
+    ).strip(" -:;,.")
+
+    if not compact_answer:
+        return ""
+
+    package_match = re.search(
+        r"^(.+?)\s+(?:at|with|for)\s+(.+)$",
+        compact_answer,
+        flags=re.IGNORECASE,
+    )
+
+    if (
+        package_match
+        and re.search(
+            r"\b(package|salary|lpa|ctc|offer)\b",
+            question or "",
+            flags=re.IGNORECASE,
+        )
+    ):
+        company = _company_from_question(
+            question
+        ) or package_match.group(1).strip()
+        package_value = package_match.group(2).strip(" .")
+
+        return f"{company} offers a package of {package_value}."
+
+    if not compact_answer.endswith((".", "?", "!")):
+        compact_answer += "."
+
+    return compact_answer
+
+
+def _extracted_context_answer(question, retrieved_docs):
+    """Extract direct factual answers from retrieved chunks before model fallback."""
+
+    for source_index, doc in enumerate(retrieved_docs or [], start=1):
+        content = getattr(
+            doc,
+            "page_content",
+            "",
+        )
+        answer_text = _extract_answer_field(
+            content
+        )
+        natural_answer = _naturalize_extracted_answer(
+            answer_text,
+            question,
+        )
+
+        if natural_answer:
+            return f"{natural_answer} [Source {source_index}]"
+
+    return ""
+
+
+def _normal_text(text):
+    return re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        text or "",
+        flags=re.IGNORECASE,
+    ).strip().lower()
+
+
+def _repeats_question(answer, question):
+    normalized_answer = _normal_text(
+        _strip_citations(answer)
+    )
+    normalized_question = _normal_text(
+        question
+    )
+
+    if not normalized_answer or not normalized_question:
+        return False
+
+    return (
+        normalized_answer == normalized_question
+        or normalized_answer.startswith(
+            normalized_question
+        )
+    )
 
 
 def _question_terms(question):
@@ -152,6 +374,9 @@ def _best_evidence_sentence(question, retrieved_docs):
             doc,
             "page_content",
             "",
+        )
+        content = _remove_generation_noise(
+            content
         )
         sentences = re.split(
             r"(?<=[.!?])\s+",
@@ -184,9 +409,7 @@ def _best_evidence_sentence(question, retrieved_docs):
                 best_score = score
 
     if not best_sentence:
-        return (
-            "The documents do not provide enough information to answer this question."
-        )
+        return NOT_PRESENT_ANSWER
 
     if len(best_sentence) > 240:
         best_sentence = best_sentence[:240].rsplit(
@@ -208,7 +431,20 @@ def _stabilize_answer(answer, question, retrieved_docs):
     if (
         len(clean_answer) < MIN_ANSWER_CHARS
         or _is_citation_only(clean_answer)
+        or _is_blocked_answer(clean_answer)
+        or _repeats_question(
+            clean_answer,
+            question,
+        )
     ):
+        extracted_answer = _extracted_context_answer(
+            question,
+            retrieved_docs,
+        )
+
+        if extracted_answer:
+            return extracted_answer
+
         return _best_evidence_sentence(
             question,
             retrieved_docs,

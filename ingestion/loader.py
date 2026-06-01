@@ -3,11 +3,12 @@ import re
 
 import pandas as pd
 
-from pypdf import PdfReader
 from docx import Document as DocxDocument
 from tempfile import NamedTemporaryFile
 
 from langchain_core.documents import Document
+
+from ingestion.adapters import get_pdf_adapter
 
 # =========================
 # Extensions
@@ -121,32 +122,11 @@ def load_pdf(
     origin,
 ):
 
-    reader = PdfReader(file)
-
-    documents = []
-
-    for page_number, page in enumerate(
-        reader.pages,
-        start=1,
-    ):
-
-        text = page.extract_text() or ""
-
-        if not text.strip():
-            continue
-
-        documents.append(
-            Document(
-                page_content=text,
-                metadata={
-                    "source": source_name,
-                    "page": page_number,
-                    "origin": origin,
-                },
-            )
-        )
-
-    return documents
+    return get_pdf_adapter().load(
+        file,
+        source_name,
+        origin,
+    )
 
 # =========================
 # Load Excel
