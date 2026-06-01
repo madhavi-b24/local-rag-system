@@ -3,6 +3,32 @@ from pipeline.retrieve import retrieve_documents
 from pipeline.rerank import rerank_documents_stage
 from pipeline.refine import refine_documents, score_confidence
 from pipeline.generate import generate_answer_stage
+from core.config import RERANK_K, RETRIEVE_K
+
+
+def _resolve_candidate_count(
+    configured_k,
+    final_top_k,
+):
+    try:
+        configured_value = int(
+            configured_k
+        )
+    except (TypeError, ValueError):
+        configured_value = 0
+
+    try:
+        final_value = int(
+            final_top_k
+        )
+    except (TypeError, ValueError):
+        final_value = 4
+
+    return max(
+        1,
+        configured_value,
+        final_value,
+    )
 
 
 def run_rag_pipeline(
@@ -20,12 +46,22 @@ def run_rag_pipeline(
         chat_history=chat_history,
     )
 
+    retrieve_k = _resolve_candidate_count(
+        RETRIEVE_K,
+        top_k,
+    )
+    rerank_k = _resolve_candidate_count(
+        RERANK_K,
+        top_k,
+    )
+
     # 2. Retrieve
     retrieved_docs = retrieve_documents(
         query=retrieval_query,
         vector_store=vector_store,
         chunks=chunks,
         top_k=top_k,
+        retrieve_k=retrieve_k,
     )
 
     if not retrieved_docs:
@@ -43,6 +79,7 @@ def run_rag_pipeline(
         query=retrieval_query,
         documents=retrieved_docs,
         top_k=top_k,
+        rerank_k=rerank_k,
     )
 
     # 4. Refine
